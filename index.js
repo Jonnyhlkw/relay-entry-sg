@@ -18,12 +18,45 @@ function uuidBytes(u) {
   return Buffer.from(hex, 'hex');
 }
 
-function fetchConfig() {
+let fetchFailures = 0;
+let fetchTimer = null;
+
+function scheduleFetch(delayMs) {
+  if (fetchTimer) clearTimeout(fetchTimer);
+  fetchTimer = setTimeout(fetchConfig, delayMs);
+}
+
+function fetchFailed(reason) {
+  // Keep serving the last good LINES; retry soon, then back off to
+  // the regular 5-minute cycle (2026-12-11: a bare JSON.parse on a
+  // non-200/redirect body left a fresh instance with zero lines).
+  fetchFailures += 1;
+  console.error('config fetch failed:', reason,
+    `(consecutive failures: ${fetchFailures})`);
+  scheduleFetch(fetchFailures < 3 ? 30 * 1000 : 5 * 60 * 1000);
+}
+
+function fetchConfig(url, redirectsLeft) {
   if (!CONFIG_URL) return;
-  https.get(CONFIG_URL, { headers: { 'User-Agent': 'relay-entry' } }, (res) => {
+  const target = url || CONFIG_URL;
+  const hops = redirectsLeft === undefined ? 3 : redirectsLeft;
+  const mod = target.startsWith('http://') ? http : https;
+  mod.get(target, { headers: { 'User-Agent': 'relay-entry' } }, (res) => {
+    const status = res.statusCode || 0;
+    if (status >= 300 && status < 400 && res.headers.location) {
+      res.resume();
+      if (hops <= 0) return fetchFailed(`too many redirects (last status ${status})`);
+      let nextUrl;
+      try { nextUrl = new URL(res.headers.location, target).href; }
+      catch { return fetchFailed(`bad redirect location (status ${status})`); }
+      return fetchConfig(nextUrl, hops - 1);
+    }
     let body = '';
     res.on('data', (d) => { body += d; });
     res.on('end', () => {
+      if (status !== 200) {
+        return fetchFailed(`status ${status} body: ${body.slice(0, 80)}`);
+      }
       try {
         const cfg = JSON.parse(body);
         const next = {};
@@ -33,13 +66,21 @@ function fetchConfig() {
             next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
           }
         }
-        if (Object.keys(next).length) { LINES = next; console.log('config loaded:', Object.keys(next).join(',')); }
-      } catch (e) { console.error('config parse failed'); }
+        if (Object.keys(next).length) {
+          LINES = next;
+          fetchFailures = 0;
+          console.log('config loaded:', Object.keys(next).join(','));
+          scheduleFetch(5 * 60 * 1000);
+        } else {
+          fetchFailed(`status ${status} but no usable lines, body: ${body.slice(0, 80)}`);
+        }
+      } catch (e) {
+        fetchFailed(`parse error (status ${status}) body: ${body.slice(0, 80)}`);
+      }
     });
-  }).on('error', () => console.error('config fetch failed'));
+  }).on('error', (e) => fetchFailed(`network error: ${e.message}`));
 }
 fetchConfig();
-setInterval(fetchConfig, 5 * 60 * 1000);
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
