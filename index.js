@@ -127,7 +127,7 @@ function dialViaProxy(line, host, port, cb) {
     cb(null, sock, rest);
   });
   sock.on('error', (e) => { if (!done) { done = true; console.log('dial error:', e.message); cb(e); } });
-  sock.setTimeout(15000, () => { if (!done) { done = true; sock.destroy(); console.log('dial timeout to', line.ur_host); cb(new Error('proxy timeout')); } });
+  sock.setTimeout(45000, () => { if (!done) { done = true; sock.destroy(); console.log('dial timeout to', line.ur_host); cb(new Error('proxy timeout')); } });
 }
 
 wss.on('connection', (ws, req) => {
