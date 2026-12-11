@@ -1,1 +1,1 @@
-{"dependencies":{"ws":"^8.18.0"},"engines":{"node":">=18"},"main":"index.js","name":"relay-entry","overrides":{"cross-spawn":"7.1.0"},"private":true,"scripts":{"start":"node index.js"},"version":"1.0.0"}
+{"dependencies":{"ws":"^8.18.0"},"engines":{"node":">=18"},"main":"index.js","name":"relay-entry","overrides":{"cross-spawn":"7.1.0"},"private":true,"scripts":{"start":"node index.js"},"version":"1.0.1"}
