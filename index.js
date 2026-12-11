@@ -39,6 +39,22 @@
 //    paying TCP+TLS handshake RTT first. Warm sockets are age-capped
 //    and evicted on close/error; a dead warm socket just fails its
 //    attempt and the race falls back to fresh dials.
+//
+// 2026-12-12 degrade revision. Twice tonight the Hostly instance
+// degraded without wedging outright: dials took 5-6s and succeeded
+// ~1 in 3, so every success reset the consecutive-failure counter
+// and the process sat degraded for ~50 minutes until a manual
+// restart. The consecutive counter cannot see "slow but sometimes
+// works". Added a sliding-window degrade trigger beside it:
+//  - severe: 8-min window, >=10 dials, success rate <=10%.
+//  - degraded: 20-min window, >=15 dials spanning >=15 min,
+//    success rate <=30%, and >=75% of dials slow (>=3s) or failed.
+// Refusals never enter the window (edge reachable = relay healthy,
+// exit-side problem; restarting cannot help). Thresholds are
+// deliberately conservative: an exit-side latency wave (40-50%
+// success at 4-6s) stays above the rate gate, so a wave does not
+// restart the fleet; only a sustained near-dead dial path does.
+// SELFHEAL_DEGRADE=0 restores the pre-revision watchdog exactly.
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
@@ -50,6 +66,16 @@ const envNum = (v, d) => { const n = Number(v); return v !== undefined && Number
 const DIAL_TIMEOUT_MS = envNum(process.env.DIAL_TIMEOUT_MS, 45000);
 const SELFHEAL_FAIL_THRESHOLD = envNum(process.env.SELFHEAL_FAIL_THRESHOLD, 5);
 const SELFHEAL_MIN_UPTIME_MS = envNum(process.env.SELFHEAL_MIN_UPTIME_MS, 5 * 60 * 1000);
+const SELFHEAL_DEGRADE = envNum(process.env.SELFHEAL_DEGRADE, 1) !== 0;
+const DEGRADE_W1_MS = envNum(process.env.DEGRADE_W1_MS, 8 * 60 * 1000);
+const DEGRADE_W1_MIN = envNum(process.env.DEGRADE_W1_MIN, 10);
+const DEGRADE_W1_RATE = envNum(process.env.DEGRADE_W1_RATE, 0.10);
+const DEGRADE_W2_MS = envNum(process.env.DEGRADE_W2_MS, 20 * 60 * 1000);
+const DEGRADE_W2_MIN = envNum(process.env.DEGRADE_W2_MIN, 15);
+const DEGRADE_W2_RATE = envNum(process.env.DEGRADE_W2_RATE, 0.30);
+const DEGRADE_W2_SPAN_MS = envNum(process.env.DEGRADE_W2_SPAN_MS, 15 * 60 * 1000);
+const DEGRADE_SLOW_MS = envNum(process.env.DEGRADE_SLOW_MS, 3000);
+const DEGRADE_SLOW_SHARE = envNum(process.env.DEGRADE_SLOW_SHARE, 0.75);
 const DIAL_RACE = envNum(process.env.DIAL_RACE, 1) !== 0;
 const DIAL_RACE_MAX = Math.max(1, envNum(process.env.DIAL_RACE_MAX, 3));
 const DIAL_HEDGE_MS = envNum(process.env.DIAL_HEDGE_MS, 500);
@@ -67,11 +93,83 @@ function uuidBytes(u) {
 }
 
 // --- self-heal watchdog -------------------------------------------------
+// === DEGRADE-WATCHDOG-BEGIN ===
+// Pure sliding-window degrade detector, clock injected via record(t,...)
+// so staging tests can replay synthetic dial sequences deterministically.
+// record returns 'severe' | 'degraded' | null. Refusals are never
+// recorded by the caller (edge reachable = relay healthy).
+function createDegradeWatchdog(o) {
+  const events = []; // {t, ok, ms}, pruned to the longest window + margin
+  const keepMs = Math.max(o.w1Ms, o.w2Ms) + 5 * 60 * 1000;
+  function stats(t, winMs) {
+    const from = t - winMs;
+    let n = 0, ok = 0, slowOrFail = 0, oldest = Infinity;
+    for (const e of events) {
+      if (e.t < from) continue;
+      n += 1;
+      if (e.ok) ok += 1;
+      if (!e.ok || e.ms >= o.slowMs) slowOrFail += 1;
+      if (e.t < oldest) oldest = e.t;
+    }
+    return {
+      n, ok,
+      rate: n ? ok / n : 1,
+      slowShare: n ? slowOrFail / n : 0,
+      span: n ? t - oldest : 0,
+    };
+  }
+  function evaluate(t) {
+    const s1 = stats(t, o.w1Ms);
+    if (s1.n >= o.w1Min && s1.rate <= o.w1Rate) return 'severe';
+    const s2 = stats(t, o.w2Ms);
+    if (s2.n >= o.w2Min && s2.span >= o.w2SpanMs &&
+        s2.rate <= o.w2Rate && s2.slowShare >= o.slowShare) return 'degraded';
+    return null;
+  }
+  function record(t, ok, ms) {
+    events.push({ t, ok: !!ok, ms: Number.isFinite(ms) ? ms : 0 });
+    const cutoff = t - keepMs;
+    let drop = 0;
+    while (drop < events.length && events[drop].t < cutoff) drop += 1;
+    if (drop) events.splice(0, drop);
+    if (events.length > 2000) events.splice(0, events.length - 2000);
+    return evaluate(t);
+  }
+  return { record, evaluate, stats, _events: events };
+}
+// === DEGRADE-WATCHDOG-END ===
+
 let consecutiveDialFailures = 0;
 let selfHealExiting = false;
+const degradeWd = SELFHEAL_DEGRADE ? createDegradeWatchdog({
+  w1Ms: DEGRADE_W1_MS, w1Min: DEGRADE_W1_MIN, w1Rate: DEGRADE_W1_RATE,
+  w2Ms: DEGRADE_W2_MS, w2Min: DEGRADE_W2_MIN, w2Rate: DEGRADE_W2_RATE,
+  w2SpanMs: DEGRADE_W2_SPAN_MS, slowMs: DEGRADE_SLOW_MS, slowShare: DEGRADE_SLOW_SHARE,
+}) : null;
 
-function noteDialSuccess() {
+function trySelfHeal(reason) {
+  if (selfHealExiting) return;
+  const uptimeMs = Date.now() - STARTED_AT;
+  if (uptimeMs < SELFHEAL_MIN_UPTIME_MS) {
+    console.error(`self-heal: ${reason} but uptime ${Math.round(uptimeMs / 1000)}s < gate ${Math.round(SELFHEAL_MIN_UPTIME_MS / 1000)}s, holding`);
+    return;
+  }
+  selfHealExiting = true;
+  console.error(`self-heal: ${reason}, exiting for platform restart`);
+  // Give the log line a moment to flush, then exit nonzero so the
+  // platform (Render/Hostly/supervisord) restarts the process.
+  setTimeout(() => process.exit(1), 250);
+}
+
+function recordDialOutcome(ok, ms) {
+  if (!degradeWd || selfHealExiting) return;
+  const verdict = degradeWd.record(Date.now(), ok, ms);
+  if (verdict) trySelfHeal(`dial path ${verdict} (sliding-window trigger)`);
+}
+
+function noteDialSuccess(ms) {
   consecutiveDialFailures = 0;
+  recordDialOutcome(true, ms);
 }
 
 function noteDialReachable() {
@@ -80,21 +178,13 @@ function noteDialReachable() {
   consecutiveDialFailures = 0;
 }
 
-function noteDialFailure(kind) {
+function noteDialFailure(kind, ms) {
   consecutiveDialFailures += 1;
   console.error(`dial failure (${kind}), consecutive: ${consecutiveDialFailures}/${SELFHEAL_FAIL_THRESHOLD}`);
-  if (selfHealExiting) return;
-  if (consecutiveDialFailures < SELFHEAL_FAIL_THRESHOLD) return;
-  const uptimeMs = Date.now() - STARTED_AT;
-  if (uptimeMs < SELFHEAL_MIN_UPTIME_MS) {
-    console.error(`self-heal: threshold reached but uptime ${Math.round(uptimeMs / 1000)}s < gate ${Math.round(SELFHEAL_MIN_UPTIME_MS / 1000)}s, holding`);
-    return;
+  recordDialOutcome(false, ms);
+  if (consecutiveDialFailures >= SELFHEAL_FAIL_THRESHOLD) {
+    trySelfHeal(`${consecutiveDialFailures} consecutive dial failures`);
   }
-  selfHealExiting = true;
-  console.error(`self-heal: ${consecutiveDialFailures} consecutive dial failures, exiting for platform restart`);
-  // Give the log line a moment to flush, then exit nonzero so the
-  // platform (Render/Hostly/supervisord) restarts the process.
-  setTimeout(() => process.exit(1), 250);
 }
 
 // --- config fetch -------------------------------------------------------
@@ -175,7 +265,7 @@ fetchConfig();
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-11 race -->');
+  res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-12 degrade -->');
 });
 
 const wss = new WebSocketServer({ noServer: true });
@@ -332,6 +422,7 @@ function dialAttempt(line, host, port, cb) {
 // resets, any refusal (edge reachable) resets without counting, and
 // only an all-attempts failure counts once toward the threshold.
 function dialViaProxy(line, host, port, cb) {
+  const dialT0 = Date.now();
   const maxAttempts = DIAL_RACE ? DIAL_RACE_MAX : 1;
   const attempts = [];
   let launched = 0;
@@ -347,12 +438,12 @@ function dialViaProxy(line, host, port, cb) {
     if (hedgeTimer) clearTimeout(hedgeTimer);
     for (const a of attempts) a.cancel();
     if (!err) {
-      noteDialSuccess();
+      noteDialSuccess(Date.now() - dialT0);
       cb(null, sock, rest);
       return;
     }
     if (reachable) noteDialReachable();
-    else noteDialFailure(lastKind);
+    else noteDialFailure(lastKind, Date.now() - dialT0);
     cb(err);
   };
 
