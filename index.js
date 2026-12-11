@@ -62,7 +62,20 @@ const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
 const CONFIG_URL = process.env.CONFIG_URL || '';
+// Mirror token gate (2026-12-12): sent as x-config-token when fetching
+// the line config. Unset = no header (transition-compatible with the
+// mirror's tolerant mode). The header is only sent to the CONFIG_URL
+// host, never across a redirect to a different host.
+const CONFIG_TOKEN = process.env.CONFIG_TOKEN || '';
+let CONFIG_HOST = '';
+try { CONFIG_HOST = new URL(CONFIG_URL).host; } catch {}
 const envNum = (v, d) => { const n = Number(v); return v !== undefined && Number.isFinite(n) && n >= 0 ? n : d; };
+// Idle self-probe (2026-12-12): synthetic dials keep the self-heal
+// watchdog fed when subscription routing starves this relay of real
+// traffic (Hostly sat at 0/3 for rounds with too few dials to reach
+// the window thresholds). SELFPROBE_MS=0 disables.
+const SELFPROBE_MS = envNum(process.env.SELFPROBE_MS, 60 * 1000);
+const SELFPROBE_TARGET = process.env.SELFPROBE_TARGET || 'www.gstatic.com:443';
 const DIAL_TIMEOUT_MS = envNum(process.env.DIAL_TIMEOUT_MS, 45000);
 const SELFHEAL_FAIL_THRESHOLD = envNum(process.env.SELFHEAL_FAIL_THRESHOLD, 5);
 const SELFHEAL_MIN_UPTIME_MS = envNum(process.env.SELFHEAL_MIN_UPTIME_MS, 5 * 60 * 1000);
@@ -213,7 +226,15 @@ function fetchConfig(url, redirectsLeft) {
   const mod = target.startsWith('http://') ? http : https;
   let settled = false;
   const fail = (reason) => { if (!settled) { settled = true; fetchFailed(reason); } };
-  const req = mod.get(target, { headers: { 'User-Agent': 'relay-entry' } }, (res) => {
+  const headers = { 'User-Agent': 'relay-entry' };
+  if (CONFIG_TOKEN) {
+    let targetHost = '';
+    try { targetHost = new URL(target).host; } catch {}
+    if (targetHost && targetHost === CONFIG_HOST) {
+      headers['x-config-token'] = CONFIG_TOKEN;
+    }
+  }
+  const req = mod.get(target, { headers }, (res) => {
     const status = res.statusCode || 0;
     if (status >= 300 && status < 400 && res.headers.location) {
       res.resume();
@@ -265,7 +286,7 @@ fetchConfig();
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-12 degrade -->');
+  res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-12 degrade+token+probe -->');
 });
 
 const wss = new WebSocketServer({ noServer: true });
@@ -421,7 +442,9 @@ function dialAttempt(line, host, port, cb) {
 // success wins. Self-heal accounting is per logical dial: success
 // resets, any refusal (edge reachable) resets without counting, and
 // only an all-attempts failure counts once toward the threshold.
-function dialViaProxy(line, host, port, cb) {
+const lastRealDialAt = new Map(); // line.id -> ms, real (non-probe) dials only
+
+function dialViaProxy(line, host, port, cb, isProbe) {
   const dialT0 = Date.now();
   const maxAttempts = DIAL_RACE ? DIAL_RACE_MAX : 1;
   const attempts = [];
@@ -437,6 +460,7 @@ function dialViaProxy(line, host, port, cb) {
     finished = true;
     if (hedgeTimer) clearTimeout(hedgeTimer);
     for (const a of attempts) a.cancel();
+    if (!isProbe) lastRealDialAt.set(line.id, Date.now());
     if (!err) {
       noteDialSuccess(Date.now() - dialT0);
       cb(null, sock, rest);
@@ -565,5 +589,49 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => { if (resumeTimer) clearInterval(resumeTimer); if (remote) remote.destroy(); });
   ws.on('error', fail);
 });
+
+// --- idle self-probe ----------------------------------------------------
+// Synthetic dials through the exact production path (dialViaProxy:
+// same hedged attempts, same timing, same watchdog accounting via
+// noteDial*). A probe success destroys its socket immediately; no
+// user-visible traffic is produced and the VLESS path is untouched.
+// Purpose: when subscription routing bypasses this relay, real dials
+// dry up and the degrade watchdog starves below its sample thresholds
+// (Hostly 2026-12-12: chain 0/3 for rounds, window never reached
+// >=15 dials). Probes guarantee the window always has samples.
+const probeInFlight = new Set();
+function selfProbeOnce() {
+  if (selfHealExiting || SELFPROBE_MS === 0) return;
+  const lines = Object.values(LINES);
+  if (!lines.length) return;
+  const sep = SELFPROBE_TARGET.lastIndexOf(':');
+  const host = SELFPROBE_TARGET.slice(0, sep);
+  const port = Number(SELFPROBE_TARGET.slice(sep + 1)) || 443;
+  for (const line of lines) {
+    if (probeInFlight.has(line.id)) continue;
+    // Idle gate: real traffic already feeds the watchdog; probes only
+    // fill sample gaps on lines with no recent real dial.
+    const lastReal = lastRealDialAt.get(line.id) || 0;
+    if (Date.now() - lastReal < SELFPROBE_MS) continue;
+    probeInFlight.add(line.id);
+    const t0 = Date.now();
+    dialViaProxy(line, host, port, (err, sock) => {
+      probeInFlight.delete(line.id);
+      if (!err && sock) {
+        console.log(`selfprobe ok ${line.id} ${Date.now() - t0}ms`);
+        sock.destroy();
+      } else {
+        console.log(`selfprobe fail ${line.id} kind=${err && err.kind} ${Date.now() - t0}ms`);
+      }
+    }, true);
+  }
+}
+if (SELFPROBE_MS > 0) {
+  const probeTimer = setInterval(selfProbeOnce, SELFPROBE_MS);
+  if (probeTimer.unref) probeTimer.unref();
+  // First probe shortly after boot so the window starts filling
+  // before the uptime gate opens.
+  setTimeout(selfProbeOnce, Math.min(SELFPROBE_MS, 5000));
+}
 
 server.listen(PORT, '0.0.0.0', () => console.log('listening on', PORT));
