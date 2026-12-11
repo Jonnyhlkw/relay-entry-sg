@@ -23,6 +23,22 @@
 // prevents restart storms; a fresh process re-arms the gate, so the
 // worst case is one self-heal restart per gate window. Idle time
 // never counts: only dial outcomes move the counter.
+//
+// 2026-12-11 race revision. The UR edge CONNECT latency tail
+// (5.0-5.6s episodes, four waves today) exceeds the phone client's
+// ~5s dial tolerance while the exit itself stays healthy, so a
+// single-shot dial loses on tail draws. Two hedges, both env-gated:
+//  - hedged dialing: parallel dial attempts staggered by
+//    DIAL_HEDGE_MS (Happy-Eyeballs / hedged-requests pattern); the
+//    first CONNECT success wins and the losers are cancelled. The
+//    logical dial fails only when every attempt fails, and the
+//    self-heal counter moves once per logical dial, so watchdog
+//    semantics are unchanged.
+//  - warm pool: a small pool of pre-established TLS connections to
+//    each line's UR edge, so a dial starts at CONNECT instead of
+//    paying TCP+TLS handshake RTT first. Warm sockets are age-capped
+//    and evicted on close/error; a dead warm socket just fails its
+//    attempt and the race falls back to fresh dials.
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
@@ -34,6 +50,12 @@ const envNum = (v, d) => { const n = Number(v); return v !== undefined && Number
 const DIAL_TIMEOUT_MS = envNum(process.env.DIAL_TIMEOUT_MS, 45000);
 const SELFHEAL_FAIL_THRESHOLD = envNum(process.env.SELFHEAL_FAIL_THRESHOLD, 5);
 const SELFHEAL_MIN_UPTIME_MS = envNum(process.env.SELFHEAL_MIN_UPTIME_MS, 5 * 60 * 1000);
+const DIAL_RACE = envNum(process.env.DIAL_RACE, 1) !== 0;
+const DIAL_RACE_MAX = Math.max(1, envNum(process.env.DIAL_RACE_MAX, 3));
+const DIAL_HEDGE_MS = envNum(process.env.DIAL_HEDGE_MS, 500);
+const WARM_POOL = envNum(process.env.WARM_POOL, 1) !== 0;
+const WARM_POOL_SIZE = Math.max(0, envNum(process.env.WARM_POOL_SIZE, 2));
+const WARM_MAX_AGE_MS = envNum(process.env.WARM_MAX_AGE_MS, 60 * 1000);
 const STARTED_AT = Date.now();
 
 let LINES = {}; // path -> {uuidBuf, ur_host, ur_port}
@@ -136,6 +158,7 @@ function fetchConfig(url, redirectsLeft) {
           LINES = next;
           fetchFailures = 0;
           console.log('config loaded:', Object.keys(next).join(','));
+          warmSyncPools();
           scheduleFetch(5 * 60 * 1000);
         } else {
           fail(`status ${status} but no usable lines, body: ${body.slice(0, 80)}`);
@@ -152,7 +175,7 @@ fetchConfig();
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-11 selfheal -->');
+  res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-11 race -->');
 });
 
 const wss = new WebSocketServer({ noServer: true });
@@ -176,12 +199,89 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
-function dialViaProxy(line, host, port, cb) {
-  const sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: line.ur_host }, () => {
-    sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
-  });
-  let resp = Buffer.alloc(0);
+// --- warm pool ----------------------------------------------------------
+// Pre-established TLS sockets to each line's UR edge, keyed by
+// line id + host:port so a config rotation drops stale pools.
+const warmPools = new Map(); // key -> [{sock, bornAt}]
+const warmKey = (line) => `${line.id}|${line.ur_host}:${line.ur_port}`;
+
+function warmEvict(key, entry) {
+  const pool = warmPools.get(key);
+  if (!pool) return;
+  const i = pool.indexOf(entry);
+  if (i !== -1) pool.splice(i, 1);
+}
+
+function warmRefill(line) {
+  if (!WARM_POOL || WARM_POOL_SIZE === 0) return;
+  const key = warmKey(line);
+  let pool = warmPools.get(key);
+  if (!pool) { pool = []; warmPools.set(key, pool); }
+  while (pool.length < WARM_POOL_SIZE) {
+    const entry = { sock: null, bornAt: Date.now() };
+    pool.push(entry); // reserve the slot before connecting
+    const sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: line.ur_host, autoSelectFamily: true }, () => {
+      entry.sock = sock;
+      entry.bornAt = Date.now();
+    });
+    entry.sock = sock;
+    sock.on('error', () => { warmEvict(key, entry); sock.destroy(); });
+    sock.on('close', () => warmEvict(key, entry));
+    // A warm socket that never finishes its handshake must not pin a slot.
+    sock.setTimeout(15000, () => { warmEvict(key, entry); sock.destroy(); });
+  }
+}
+
+function warmAcquire(line) {
+  if (!WARM_POOL || WARM_POOL_SIZE === 0) return null;
+  const key = warmKey(line);
+  const pool = warmPools.get(key);
+  if (!pool) { warmRefill(line); return null; }
+  const now = Date.now();
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const e = pool[i];
+    const s = e.sock;
+    if (!s || s.destroyed || s.readableEnded || now - e.bornAt > WARM_MAX_AGE_MS) {
+      pool.splice(i, 1);
+      if (s) s.destroy();
+      continue;
+    }
+    if (s.connecting) continue; // handshake still in flight
+    pool.splice(i, 1);
+    s.removeAllListeners('error');
+    s.removeAllListeners('close');
+    s.setTimeout(0);
+    warmRefill(line);
+    return s;
+  }
+  warmRefill(line);
+  return null;
+}
+
+// Drop pools whose line vanished or rotated, refill the rest.
+function warmSyncPools() {
+  if (!WARM_POOL) return;
+  const live = new Set(Object.values(LINES).map(warmKey));
+  for (const [key, pool] of warmPools) {
+    if (!live.has(key)) {
+      for (const e of pool) if (e.sock) e.sock.destroy();
+      warmPools.delete(key);
+    }
+  }
+  for (const line of Object.values(LINES)) warmRefill(line);
+}
+const warmSweeper = setInterval(warmSyncPools, 20000);
+if (warmSweeper.unref) warmSweeper.unref();
+
+// --- dialing ------------------------------------------------------------
+// One dial attempt: TLS (warm socket if offered) + CONNECT. cb fires
+// exactly once with (null, sock, rest) on success or (err) where
+// err.kind is 'refused' | 'error' | 'close' | 'timeout'. cancel()
+// destroys the attempt socket; a cancelled attempt never calls back.
+function dialAttempt(line, host, port, cb) {
+  let sock = warmAcquire(line);
   let done = false;
+  let cancelled = false;
   const finish = (err, rest) => {
     if (done) return;
     done = true;
@@ -189,24 +289,99 @@ function dialViaProxy(line, host, port, cb) {
     sock.removeAllListeners('data');
     cb(null, sock, rest);
   };
+  const fail = (kind, msg) => { const e = new Error(msg); e.kind = kind; finish(e); };
+  const sendConnect = () => {
+    if (!cancelled && !done) {
+      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+    }
+  };
+  if (sock) {
+    sendConnect();
+  } else {
+    sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: line.ur_host, autoSelectFamily: true }, sendConnect);
+  }
+  let resp = Buffer.alloc(0);
   sock.on('data', (d) => {
-    if (done) return;
+    if (done || cancelled) return;
     resp = Buffer.concat([resp, d]);
     const idx = resp.indexOf('\r\n\r\n');
-    if (idx === -1) { if (resp.length > 8192) finish(new Error('bad proxy resp')); return; }
+    if (idx === -1) { if (resp.length > 8192) fail('error', 'bad proxy resp'); return; }
     const head = resp.subarray(0, idx).toString('latin1');
     if (!/^HTTP\/1\.[01] 200/.test(head)) {
       console.log('proxy refused:', head.split('\r\n')[0]);
-      noteDialReachable();
-      finish(new Error('proxy refused'));
+      fail('refused', 'proxy refused');
       return;
     }
-    noteDialSuccess();
     finish(null, resp.subarray(idx + 4));
   });
-  sock.on('error', (e) => { if (!done) { console.log('dial error:', e.message); noteDialFailure('error'); finish(e); } });
-  sock.on('close', () => { if (!done) { console.log('dial closed before CONNECT response from', line.ur_host); noteDialFailure('close'); finish(new Error('proxy closed')); } });
-  sock.setTimeout(DIAL_TIMEOUT_MS, () => { if (!done) { console.log('dial timeout to', line.ur_host); noteDialFailure('timeout'); finish(new Error('proxy timeout')); } });
+  sock.on('error', (e) => { if (!done && !cancelled) { console.log('dial error:', e.message); fail('error', e.message); } });
+  sock.on('close', () => { if (!done && !cancelled) { console.log('dial closed before CONNECT response from', line.ur_host); fail('close', 'proxy closed'); } });
+  sock.setTimeout(DIAL_TIMEOUT_MS, () => { if (!done && !cancelled) { console.log('dial timeout to', line.ur_host); fail('timeout', 'proxy timeout'); } });
+  return {
+    cancel() {
+      if (done) return;
+      cancelled = true;
+      done = true;
+      sock.destroy();
+    },
+  };
+}
+
+// Logical dial: hedged attempts staggered by DIAL_HEDGE_MS, first
+// success wins. Self-heal accounting is per logical dial: success
+// resets, any refusal (edge reachable) resets without counting, and
+// only an all-attempts failure counts once toward the threshold.
+function dialViaProxy(line, host, port, cb) {
+  const maxAttempts = DIAL_RACE ? DIAL_RACE_MAX : 1;
+  const attempts = [];
+  let launched = 0;
+  let settled = 0;
+  let reachable = false;
+  let lastKind = 'error';
+  let finished = false;
+  let hedgeTimer = null;
+
+  const finishAll = (err, sock, rest) => {
+    if (finished) return;
+    finished = true;
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+    for (const a of attempts) a.cancel();
+    if (!err) {
+      noteDialSuccess();
+      cb(null, sock, rest);
+      return;
+    }
+    if (reachable) noteDialReachable();
+    else noteDialFailure(lastKind);
+    cb(err);
+  };
+
+  const launch = () => {
+    if (finished || launched >= maxAttempts) return;
+    launched += 1;
+    const attempt = dialAttempt(line, host, port, (err, sock, rest) => {
+      settled += 1;
+      if (finished) { if (sock) sock.destroy(); return; }
+      if (!err) { finishAll(null, sock, rest); return; }
+      if (err.kind === 'refused') reachable = true;
+      else lastKind = err.kind || 'error';
+      if (settled >= maxAttempts) {
+        const e = new Error(reachable ? 'proxy refused' : 'proxy dial failed');
+        e.kind = reachable ? 'refused' : lastKind;
+        finishAll(e);
+      } else if (launched < maxAttempts) {
+        // A failed attempt frees its slot immediately; the stagger
+        // only paces attempts while earlier ones are still pending.
+        if (hedgeTimer) clearTimeout(hedgeTimer);
+        launch();
+      }
+    });
+    attempts.push(attempt);
+    if (launched < maxAttempts) {
+      hedgeTimer = setTimeout(launch, DIAL_HEDGE_MS);
+    }
+  };
+  launch();
 }
 
 wss.on('connection', (ws, req) => {
